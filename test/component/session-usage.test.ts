@@ -40,6 +40,10 @@ test('PiAcpSession: sums assistant message_end usage over a turn and resets per 
 
   const second = session.promptWithUsage('again')
   proc.emit({ type: 'agent_start' })
+  proc.emit({
+    type: 'message_end',
+    message: { role: 'assistant', usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 } }
+  })
   proc.emit({ type: 'agent_end' })
   proc.emit({ type: 'agent_settled' })
   assert.deepEqual(await second, { stopReason: 'end_turn', usage: undefined })
