@@ -45,7 +45,7 @@ export function addPiUsage(totals: PiUsageTotals, usage: unknown): boolean {
   const total = validNumber(u.totalTokens) ?? 0
   const reasoning = validNumber(u.reasoning)
 
-  if (input + output + cacheRead + cacheWrite + total === 0) {
+  if (input + output + cacheRead + cacheWrite + total + (reasoning ?? 0) === 0) {
     totals.unmeasuredMessages += 1
     return false
   }
