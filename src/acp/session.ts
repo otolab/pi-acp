@@ -4,6 +4,7 @@ import type {
   McpServer,
   PermissionOption,
   SessionUpdate,
+  Usage,
   ToolCallContent,
   ToolCallLocation,
   ToolKind
@@ -11,6 +12,7 @@ import type {
 import { RequestError } from '@agentclientprotocol/sdk'
 import { readFileSync } from 'node:fs'
 import { isAbsolute, resolve as resolvePath } from 'node:path'
+import { addPiUsage, createUsageTotals, toAcpUsage, type PiUsageTotals } from './usage.js'
 import {
   PiRpcProcess,
   PiRpcSpawnError,
@@ -44,9 +46,11 @@ type SessionCreateParams = {
 
 export type StopReason = 'end_turn' | 'cancelled' | 'error'
 
+export type TurnResult = { stopReason: StopReason; usage?: Usage }
+
 type PendingTurn = {
   title?: string
-  resolve: (reason: StopReason) => void
+  resolve: (result: TurnResult) => void
   reject: (err: unknown) => void
 }
 
@@ -54,7 +58,7 @@ type QueuedTurn = {
   message: string
   images: unknown[]
   title?: string
-  resolve: (reason: StopReason) => void
+  resolve: (result: TurnResult) => void
   reject: (err: unknown) => void
 }
 
@@ -301,6 +305,7 @@ export class PiAcpSession {
 
   // Current in-flight turn (if any). Additional prompts are queued.
   private pendingTurn: PendingTurn | null = null
+  private turnUsage: PiUsageTotals = createUsageTotals()
   private readonly turnQueue: QueuedTurn[] = []
   // Track tool call statuses and ensure they are monotonic (pending -> in_progress -> completed).
   // Some pi events can arrive out of order (e.g. late toolcall_* deltas after execution starts),
@@ -365,10 +370,14 @@ export class PiAcpSession {
   }
 
   async prompt(message: string, images: unknown[] = [], title?: string): Promise<StopReason> {
+    return (await this.promptWithUsage(message, images, title)).stopReason
+  }
+
+  async promptWithUsage(message: string, images: unknown[] = [], title?: string): Promise<TurnResult> {
     // pi RPC mode disables slash command expansion, so we do it here.
     const expandedMessage = expandSlashCommand(message, this.fileCommands)
 
-    const turnPromise = new Promise<StopReason>((resolve, reject) => {
+    const turnPromise = new Promise<TurnResult>((resolve, reject) => {
       const queued: QueuedTurn = { message: expandedMessage, images, title, resolve, reject }
 
       // If a turn is already running, enqueue.
@@ -408,7 +417,7 @@ export class PiAcpSession {
 
     if (this.turnQueue.length) {
       const queued = this.turnQueue.splice(0, this.turnQueue.length)
-      for (const t of queued) t.resolve('cancelled')
+      for (const t of queued) t.resolve({ stopReason: 'cancelled' })
 
       this.emit({
         sessionUpdate: 'agent_message_chunk',
@@ -518,7 +527,7 @@ export class PiAcpSession {
     await this.publishContextUsage()
 
     const reason: StopReason = this.cancelRequested ? 'cancelled' : 'end_turn'
-    this.pendingTurn?.resolve(reason)
+    this.pendingTurn?.resolve({ stopReason: reason, usage: toAcpUsage(this.turnUsage) })
     this.pendingTurn = null
     this.inAgentLoop = false
 
@@ -595,6 +604,7 @@ export class PiAcpSession {
   private startTurn(t: QueuedTurn): void {
     this.cancelRequested = false
     this.inAgentLoop = false
+    this.turnUsage = createUsageTotals()
 
     this.pendingTurn = { title: t.title, resolve: t.resolve, reject: t.reject }
     void this.maybeAutoTitle(t.title)
@@ -618,7 +628,7 @@ export class PiAcpSession {
           this.pendingTurn?.reject(authErr)
         } else {
           const reason: StopReason = this.cancelRequested ? 'cancelled' : 'error'
-          this.pendingTurn?.resolve(reason)
+          this.pendingTurn?.resolve({ stopReason: reason, usage: toAcpUsage(this.turnUsage) })
         }
 
         this.pendingTurn = null
@@ -943,6 +953,12 @@ export class PiAcpSession {
             text: 'Automatic compaction finished; context was summarized to continue the session.'
           } satisfies ContentBlock
         })
+        break
+      }
+
+      case 'message_end': {
+        const message = (ev as { message?: { role?: unknown; usage?: unknown } }).message
+        if (message?.role === 'assistant') addPiUsage(this.turnUsage, message.usage)
         break
       }
 

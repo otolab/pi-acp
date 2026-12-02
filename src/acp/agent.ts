@@ -884,14 +884,14 @@ export class PiAcpAgent implements ACPAgent {
       }
     }
 
-    const result = await session.prompt(message, images, promptToSessionTitle(params.prompt) ?? undefined)
+    const result = await session.promptWithUsage(message, images, promptToSessionTitle(params.prompt) ?? undefined)
 
     // ACP StopReason does not include "error"; if pi fails we map to end_turn for now,
     // unless we know this was a cancellation.
     const stopReason: StopReason =
-      result === 'error' ? (session.wasCancelRequested() ? 'cancelled' : 'end_turn') : result
+      result.stopReason === 'error' ? (session.wasCancelRequested() ? 'cancelled' : 'end_turn') : result.stopReason
 
-    return { stopReason }
+    return result.usage ? { stopReason, usage: result.usage } : { stopReason }
   }
 
   async cancel(params: CancelNotification): Promise<void> {
