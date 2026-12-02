@@ -9,6 +9,29 @@ test('toAcpUsage: returns undefined when no usage was reported', () => {
   assert.equal(toAcpUsage(t), undefined)
 })
 
+test('toAcpUsage: treats all-zero usage as unmeasured rather than zero tokens', () => {
+  const t = createUsageTotals()
+  const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { total: 0 } }
+  assert.equal(addPiUsage(t, zero), false)
+  assert.equal(addPiUsage(t, { ...zero, reasoning: 0 }), false)
+  assert.equal(toAcpUsage(t), undefined)
+})
+
+test('toAcpUsage: flags partially measured turns in _meta', () => {
+  const t = createUsageTotals()
+  addPiUsage(t, { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15 })
+  addPiUsage(t, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 })
+  addPiUsage(t, undefined)
+  assert.deepEqual(toAcpUsage(t), {
+    totalTokens: 15,
+    inputTokens: 10,
+    outputTokens: 5,
+    cachedReadTokens: 0,
+    cachedWriteTokens: 0,
+    _meta: { piAcp: { usageComplete: false, measuredMessages: 1, unmeasuredMessages: 2 } }
+  })
+})
+
 test('toAcpUsage: maps and sums fields, omitting thoughtTokens without reasoning', () => {
   const t = createUsageTotals()
   addPiUsage(t, { input: 10, output: 5, cacheRead: 2, cacheWrite: 1, totalTokens: 18 })

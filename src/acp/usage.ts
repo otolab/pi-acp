@@ -8,7 +8,8 @@ export type PiUsageTotals = {
   reasoning: number
   totalTokens: number
   hasReasoning: boolean
-  messages: number
+  measuredMessages: number
+  unmeasuredMessages: number
 }
 
 export function createUsageTotals(): PiUsageTotals {
@@ -20,7 +21,8 @@ export function createUsageTotals(): PiUsageTotals {
     reasoning: 0,
     totalTokens: 0,
     hasReasoning: false,
-    messages: 0
+    measuredMessages: 0,
+    unmeasuredMessages: 0
   }
 }
 
@@ -28,37 +30,46 @@ function validNumber(v: unknown): number | undefined {
   return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : undefined
 }
 
-/** Adds a pi assistant message usage into totals. Returns false if the usage was unusable. */
+/**
+ * Adds a pi assistant message usage into totals. Returns false if the usage was not measured.
+ *
+ * pi providers initialize every counter to 0 and only overwrite them when the API reports
+ * usage, so an all-zero usage means "not reported", not "zero tokens".
+ */
 export function addPiUsage(totals: PiUsageTotals, usage: unknown): boolean {
-  if (!usage || typeof usage !== 'object') return false
-  const u = usage as Record<string, unknown>
-  const input = validNumber(u.input)
-  const output = validNumber(u.output)
-  const cacheRead = validNumber(u.cacheRead)
-  const cacheWrite = validNumber(u.cacheWrite)
+  const u = usage && typeof usage === 'object' ? (usage as Record<string, unknown>) : {}
+  const input = validNumber(u.input) ?? 0
+  const output = validNumber(u.output) ?? 0
+  const cacheRead = validNumber(u.cacheRead) ?? 0
+  const cacheWrite = validNumber(u.cacheWrite) ?? 0
+  const total = validNumber(u.totalTokens) ?? 0
   const reasoning = validNumber(u.reasoning)
-  const total = validNumber(u.totalTokens)
-  if ([input, output, cacheRead, cacheWrite, reasoning, total].every(v => v === undefined)) return false
 
-  const i = input ?? 0
-  const o = output ?? 0
-  const cr = cacheRead ?? 0
-  const cw = cacheWrite ?? 0
-  totals.input += i
-  totals.output += o
-  totals.cacheRead += cr
-  totals.cacheWrite += cw
-  totals.totalTokens += total ? total : i + o + cr + cw
+  if (input + output + cacheRead + cacheWrite + total === 0) {
+    totals.unmeasuredMessages += 1
+    return false
+  }
+
+  totals.input += input
+  totals.output += output
+  totals.cacheRead += cacheRead
+  totals.cacheWrite += cacheWrite
+  totals.totalTokens += total || input + output + cacheRead + cacheWrite
   if (reasoning !== undefined) {
     totals.reasoning += reasoning
     totals.hasReasoning = true
   }
-  totals.messages += 1
+  totals.measuredMessages += 1
   return true
 }
 
+/**
+ * Returns undefined when no assistant message in the turn reported usage, so clients can
+ * tell "unknown" apart from a real zero. When only some messages were measured, the totals
+ * are a lower bound and `_meta.piAcp` carries the measured/unmeasured message counts.
+ */
 export function toAcpUsage(totals: PiUsageTotals): Usage | undefined {
-  if (totals.messages === 0) return undefined
+  if (totals.measuredMessages === 0) return undefined
   const usage: Usage = {
     totalTokens: totals.totalTokens,
     inputTokens: totals.input,
@@ -67,5 +78,14 @@ export function toAcpUsage(totals: PiUsageTotals): Usage | undefined {
     cachedWriteTokens: totals.cacheWrite
   }
   if (totals.hasReasoning) usage.thoughtTokens = totals.reasoning
+  if (totals.unmeasuredMessages > 0) {
+    usage._meta = {
+      piAcp: {
+        usageComplete: false,
+        measuredMessages: totals.measuredMessages,
+        unmeasuredMessages: totals.unmeasuredMessages
+      }
+    }
+  }
   return usage
 }
