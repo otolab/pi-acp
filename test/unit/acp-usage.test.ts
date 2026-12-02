@@ -17,6 +17,19 @@ test('toAcpUsage: treats all-zero usage as unmeasured rather than zero tokens', 
   assert.equal(toAcpUsage(t), undefined)
 })
 
+test('toAcpUsage: counts reasoning-only usage as measured', () => {
+  const t = createUsageTotals()
+  assert.equal(addPiUsage(t, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, reasoning: 3 }), true)
+  assert.deepEqual(toAcpUsage(t), {
+    totalTokens: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    cachedReadTokens: 0,
+    cachedWriteTokens: 0,
+    thoughtTokens: 3
+  })
+})
+
 test('toAcpUsage: flags partially measured turns in _meta', () => {
   const t = createUsageTotals()
   addPiUsage(t, { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15 })
