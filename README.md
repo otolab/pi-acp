@@ -169,6 +169,16 @@ Other built-in commands:
 
 **Note**: Slash commands provided by pi extensions are not currently supported.
 
+### Experimental permission input metadata
+
+A compatible experimental permission-system sender can attach a frame to a Pi RPC permission select title. This is a temporary bridge across **unmodified Pi**. For the same select, `pi-acp` validates the frame and places its v2 body in the ACP `session/request_permission` request-level `_meta['org.agents-ensemble.permission-input']`. The body contains `version: 2`, gate `requestId`, tool `executionId`, `toolName`, explicit `parent` (`known` with an execution ID, `root`, or `unavailable`), and `input`. An available input uses a canonical JSON object string in `input.payload`; an unavailable input reports `input_not_lossless_json`.
+
+For a conforming trial sender, the input is the lossless JSON value received by the permission-system `tool_call` handler after Pi preparation/validation, not the model's original bytes or necessarily the final arguments after later extensions modify them. The adapter validates the representation but cannot prove the producer captured it losslessly.
+
+The adapter restores the display in both `toolCall.title` and `toolCall.rawInput.title`, removes the outer frame, and keeps embedded marker-like display text escaped. V1 frames are display-only and produce no input metadata. Unknown or broken frames, mismatched titles, and simultaneous native metadata and frame candidates produce no extracted input metadata; no other candidate repairs a conflict. Recognizable frame-like ordinary text may also receive an unavailable display. Ordinary unframed selects and their options, answer routing, cancellation, and permission decisions remain unchanged.
+
+The metadata can contain the **full input**: ACP consumers are responsible for controlling exposure in notifications and logs. For example, [ensemble's `get_permission_input` consumer](https://github.com/otolab/agents-ensemble/blob/935f4dabd37d1ec025360ae50940c8756a5d7a84/docs/builtin-pi-worker-restrictions.md#pending-の対象入力を確認する) separates display from explicit retrieval; that tool is not provided by `pi-acp`. The frame and metadata do not authenticate the sender or guarantee integrity, arbitrary safe capacity, or general secret detection. Producer previews and consumer conversation history may still contain sensitive data. A compatible sender/adapter combination is not yet distributed for normal use.
+
 ## Authentication (ACP Registry support)
 
 This agent supports **Terminal Auth** for the [ACP Registry](https://agentclientprotocol.com/get-started/registry).
