@@ -35,6 +35,7 @@ import {
   isBashTool
 } from './translate/bash.js'
 import { toolResultToText } from './translate/pi-tools.js'
+import { convertSelectPermission } from './permission-input.js'
 
 type SessionCreateParams = {
   cwd: string
@@ -1079,7 +1080,7 @@ export class PiAcpSession {
     try {
       return await this.conn.requestPermission({
         sessionId: this.sessionId,
-        toolCall: extensionUiToolCall(id, ev),
+        ...convertSelectPermission(extensionUiToolCall(id, ev), ev._meta),
         options
       })
     } catch {
