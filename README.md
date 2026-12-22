@@ -13,6 +13,8 @@ Expect some minor breaking changes.
 ## Features
 
 - Streams assistant output as ACP `agent_message_chunk`
+- Reports a final model or prompt failure as an ACP request error instead of `end_turn`; cancellation remains `cancelled`. The error contains a bounded diagnostic when it can be separated from the provider response, or a fallback otherwise. Diagnostics may themselves contain sensitive information and should be handled accordingly.
+  - In Agents Ensemble, failed-round token usage can be unrecorded; missing usage does not mean zero. See [agents-ensemble#1362](https://github.com/otolab/agents-ensemble/issues/1362).
 - Maps pi tool execution to ACP `tool_call` / `tool_call_update`
   - Tool call locations are surfaced when available for ACP clients that support opening the referenced file/context
   - Relative file paths from pi are resolved against the session cwd before being emitted as ACP tool locations, which enables follow-along features in clients like Zed
