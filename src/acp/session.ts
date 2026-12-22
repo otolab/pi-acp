@@ -21,6 +21,7 @@ import {
   type PiSessionStats
 } from '../pi-rpc/process.js'
 import { maybeAuthRequiredError } from './auth-required.js'
+import { promptFailure } from './prompt-error.js'
 import { SessionStore } from './session-store.js'
 import { expandSlashCommand, type FileSlashCommand } from './slash-commands.js'
 import {
@@ -49,10 +50,16 @@ export type StopReason = 'end_turn' | 'cancelled' | 'error'
 
 export type TurnResult = { stopReason: StopReason; usage?: Usage }
 
+type TurnOutcome = { result: TurnResult } | { error: RequestError }
+
 type PendingTurn = {
   title?: string
   resolve: (result: TurnResult) => void
   reject: (err: unknown) => void
+  accepted: boolean
+  finalized: boolean
+  settled?: TurnOutcome
+  lastAssistant?: { stopReason?: unknown; errorMessage?: unknown }
 }
 
 type QueuedTurn = {
@@ -522,30 +529,55 @@ export class PiAcpSession {
     await this.flushEmits()
   }
 
-  private async settleTurn(): Promise<void> {
-    // Ensure all updates derived from pi events (plus the final usage update) are
-    // delivered before we resolve the ACP `session/prompt` request.
-    await this.publishContextUsage()
+  private settleTurn(): void {
+    const turn = this.pendingTurn
+    if (!turn || turn.finalized || turn.settled) return
 
-    const reason: StopReason = this.cancelRequested ? 'cancelled' : 'end_turn'
-    this.pendingTurn?.resolve({ stopReason: reason, usage: toAcpUsage(this.turnUsage) })
-    this.pendingTurn = null
-    this.inAgentLoop = false
+    // Capture the outcome before any usage or notification await. A later cancel
+    // cannot turn an already settled result into cancellation.
+    const usage = toAcpUsage(this.turnUsage)
+    turn.settled = this.cancelRequested
+      ? { result: { stopReason: 'cancelled', usage } }
+      : turn.lastAssistant?.stopReason === 'error'
+        ? { error: promptFailure(turn.lastAssistant.errorMessage) }
+        : { result: { stopReason: 'end_turn', usage } }
 
-    // Start next queued prompt, if any.
-    const next = this.turnQueue.shift()
-    if (next) {
-      this.emit({
-        sessionUpdate: 'agent_message_chunk',
-        content: { type: 'text', text: `Starting queued message. (${this.turnQueue.length} remaining)` }
-      })
-      this.startTurn(next)
-    } else {
-      this.emit({
-        sessionUpdate: 'session_info_update',
-        _meta: { piAcp: { queueDepth: 0, running: false } }
-      })
-    }
+    // A normal event cannot prove that the prompt RPC accepted the request.
+    if ('result' in turn.settled && turn.settled.result.stopReason === 'end_turn' && !turn.accepted) return
+    this.finishTurn(turn, turn.settled, 'settled')
+  }
+
+  private finishTurn(turn: PendingTurn, outcome: TurnOutcome, source: 'settled' | 'rejected'): void {
+    if (turn.finalized || this.pendingTurn !== turn) return
+    turn.finalized = true
+
+    void (async () => {
+      // Deliver event updates before completing the ACP request. Capture above,
+      // not after these awaits, so cancel and duplicate events cannot overwrite it.
+      if (source === 'settled') await this.publishContextUsage()
+      else await this.flushEmits()
+
+      if ('error' in outcome) turn.reject(outcome.error)
+      else turn.resolve(outcome.result)
+      this.pendingTurn = null
+      this.inAgentLoop = false
+
+      // A rejected prompt RPC may indicate an unhealthy process; retain the
+      // existing behavior of not automatically starting its queued prompts.
+      const next = source === 'settled' ? this.turnQueue.shift() : undefined
+      if (next) {
+        this.emit({
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: `Starting queued message. (${this.turnQueue.length} remaining)` }
+        })
+        this.startTurn(next)
+      } else {
+        this.emit({
+          sessionUpdate: 'session_info_update',
+          _meta: { piAcp: { queueDepth: this.turnQueue.length, running: false } }
+        })
+      }
+    })()
   }
 
   private emitBashToolCall(params: {
@@ -607,7 +639,8 @@ export class PiAcpSession {
     this.inAgentLoop = false
     this.turnUsage = createUsageTotals()
 
-    this.pendingTurn = { title: t.title, resolve: t.resolve, reject: t.reject }
+    const turn: PendingTurn = { title: t.title, resolve: t.resolve, reject: t.reject, accepted: false, finalized: false }
+    this.pendingTurn = turn
     void this.maybeAutoTitle(t.title)
 
     // Publish queue depth (0 because we're starting the turn now).
@@ -619,30 +652,23 @@ export class PiAcpSession {
     // Kick off pi, but completion is determined by pi events, not the RPC response.
     // The prompt RPC only acknowledges acceptance; retry, compaction, or queued
     // continuations may emit multiple `agent_end` events before `agent_settled`.
-    this.proc.prompt(t.message, t.images).catch(err => {
-      // If the subprocess errors before we get `agent_settled`, treat as error unless cancelled.
-      // Also ensure we flush any already-enqueued updates first.
-      void this.flushEmits().finally(() => {
-        // If this looks like an auth/config issue, surface AUTH_REQUIRED so clients can offer terminal login.
-        const authErr = maybeAuthRequiredError(err)
-        if (authErr) {
-          this.pendingTurn?.reject(authErr)
-        } else {
-          const reason: StopReason = this.cancelRequested ? 'cancelled' : 'error'
-          this.pendingTurn?.resolve({ stopReason: reason, usage: toAcpUsage(this.turnUsage) })
-        }
-
-        this.pendingTurn = null
-        this.inAgentLoop = false
-
-        // If the prompt failed, do not automatically proceed—pi may be unhealthy.
-        // But we still clear the queueDepth metadata.
-        this.emit({
-          sessionUpdate: 'session_info_update',
-          _meta: { piAcp: { queueDepth: this.turnQueue.length, running: false } }
-        })
-      })
-      void err
+    void this.proc.prompt(t.message, t.images).then(() => {
+      if (this.pendingTurn !== turn || turn.finalized) return
+      turn.accepted = true
+      if (turn.settled) this.finishTurn(turn, turn.settled, 'settled')
+    }, err => {
+      if (this.pendingTurn !== turn || turn.finalized) return
+      // If a normal settled event came first, ignore a cancel that followed it.
+      const cancelled = turn.settled
+        ? 'result' in turn.settled && turn.settled.result.stopReason === 'cancelled'
+        : this.cancelRequested
+      const authErr = maybeAuthRequiredError(err)
+      const outcome: TurnOutcome = authErr
+        ? { error: promptFailure(err, authErr) }
+        : cancelled
+          ? { result: { stopReason: 'cancelled', usage: toAcpUsage(this.turnUsage) } }
+          : { error: promptFailure(err) }
+      this.finishTurn(turn, outcome, 'rejected')
     })
   }
 
@@ -958,8 +984,14 @@ export class PiAcpSession {
       }
 
       case 'message_end': {
-        const message = (ev as { message?: { role?: unknown; usage?: unknown } }).message
-        if (message?.role === 'assistant') addPiUsage(this.turnUsage, message.usage)
+        const message = (ev as { message?: { role?: unknown; usage?: unknown; stopReason?: unknown; errorMessage?: unknown } }).message
+        if (message?.role === 'assistant') {
+          addPiUsage(this.turnUsage, message.usage)
+          const turn = this.pendingTurn
+          if (turn && !turn.finalized && !turn.settled) {
+            turn.lastAssistant = { stopReason: message.stopReason, errorMessage: message.errorMessage }
+          }
+        }
         break
       }
 
@@ -982,7 +1014,7 @@ export class PiAcpSession {
       }
 
       case 'agent_settled': {
-        void this.settleTurn()
+        this.settleTurn()
         break
       }
 
